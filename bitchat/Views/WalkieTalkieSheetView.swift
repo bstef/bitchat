@@ -18,9 +18,9 @@ import UIKit
 #endif
 
 struct WalkieTalkieSheetView: View {
-    @EnvironmentObject private var conversationUIModel: ConversationUIModel
-    @EnvironmentObject private var privateConversationModel: PrivateConversationModel
-    @EnvironmentObject private var peerListModel: PeerListModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PrivateConversationModel.self) private var privateConversationModel
+    @Environment(PeerListModel.self) private var peerListModel
     @ObservedObject var voiceRecordingVM: VoiceRecordingViewModel
     @ObservedObject private var pttPreferences = PTTPreferences.shared
     #if os(iOS)
@@ -201,8 +201,8 @@ struct WalkieTalkieSheetView: View {
 
             bottomControlsRow
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 16)
+        .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+        .padding(.top, ChromeMetrics.sheetHeaderTopPadding)
         .padding(.bottom, 20)
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -226,7 +226,12 @@ struct WalkieTalkieSheetView: View {
             Text(String(localized: "voice.error.title", defaultValue: "Recording error", comment: "Title of the voice recording error alert")),
             isPresented: Binding(
                 get: { voiceRecordingVM.showAlert },
-                set: { if !$0 { voiceRecordingVM.showAlert = false } }
+                set: { isPresented in
+                    guard !isPresented, voiceRecordingVM.showAlert else { return }
+                    Task { @MainActor in
+                        voiceRecordingVM.showAlert = false
+                    }
+                }
             ),
             actions: {
                 Button(String(localized: "common.ok"), role: .cancel) {}
@@ -352,17 +357,10 @@ struct WalkieTalkieSheetView: View {
 
             Spacer(minLength: 8)
 
-            Button {
+            SheetCloseButton {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundColor(palette.secondary.opacity(0.75))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "common.close", defaultValue: "Close", comment: "Close button"))
+            .foregroundColor(palette.primary)
         }
     }
 
@@ -842,7 +840,7 @@ struct WalkieTalkieSheetView: View {
                         .font(.system(size: 13, weight: .semibold))
                     Text(
                         systemPTT.isActive
-                        ? String(localized: "walkie.system_ptt.active", defaultValue: "Lock-Screen PTT Active · Tap to Leave", comment: "Button when iOS PushToTalk channel is active on Lock Screen and Dynamic Island")
+                        ? String(localized: "walkie.system_ptt.active", defaultValue: "Pinned to Lock Screen · Tap to Unpin", comment: "Button when iOS PushToTalk channel is active on Lock Screen and Dynamic Island")
                         : String(localized: "walkie.system_ptt.join", defaultValue: "Pin to Lock Screen & Dynamic Island", comment: "Button to join iOS system PushToTalk channel")
                     )
                     .bitchatFont(size: 12, weight: .semibold)
