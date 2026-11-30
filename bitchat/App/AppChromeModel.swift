@@ -11,7 +11,6 @@ final class AppChromeModel {
     var nickname: String
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
-    var isLocationChannelsSheetPresented = false
     var isNoticesSheetPresented = false
     /// When the sheet is opened for "notes left here" (empty mesh timeline),
     /// it should land on the geo tab instead of the channel-derived default.
@@ -98,7 +97,7 @@ final class AppChromeModel {
     }
 
     /// Presents the App Info sheet. Pass a pane when the launching control
-    /// promises one (e.g., the gateway globe opens settings); nil keeps the
+    /// promises one (e.g., the Chats nickname button opens settings); nil keeps the
     /// sheet's own sticky last-used pane.
     func presentAppInfo(pane: AppInfoView.Pane? = nil) {
         if let pane {
@@ -189,7 +188,6 @@ final class AppChromeModel {
         // path keeps its sheet presented) would hide the one signal that says
         // whether the wipe worked.
         isAppInfoPresented = false
-        isLocationChannelsSheetPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
 

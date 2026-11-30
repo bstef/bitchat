@@ -101,6 +101,17 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     /// Whether any current private-chat copy of this stable ID came from a
     /// remote peer and therefore requires a receiver tombstone.
     func requiresPrivateMediaTombstone(messageID: String) -> Bool
+
+    // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
+    func currentNostrIdentityForMedia() -> NostrIdentity?
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
+}
+
+extension ChatMediaTransferContext {
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
+    func currentNostrIdentityForMedia() -> NostrIdentity? { nil }
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
 }
 
 extension ChatViewModel: ChatMediaTransferContext {
@@ -197,10 +208,36 @@ extension ChatViewModel: ChatMediaTransferContext {
         fileTransport?.cancelTransfer(transferId)
     }
 
+    func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
+        guard !peerID.isGroup else { return false }
+        if meshService.isPeerConnected(peerID) || meshService.isPeerReachable(peerID) {
+            return true
+        }
+        // Only switch to encrypted Blossom over Nostr when the network gate is
+        // active and this peer actually has a direct Nostr route; otherwise keep
+        // the local BLE Noise media path (including offline BLE-only peers).
+        guard NetworkActivationService.shared.activationAllowed,
+              hasDirectNostrRoute(for: peerID) else {
+            return true
+        }
+        return false
+    }
+
+    func currentNostrIdentityForMedia() -> NostrIdentity? {
+        guard NetworkActivationService.shared.activationAllowed else { return nil }
+        return try? idBridge.getCurrentNostrIdentity()
+    }
+
+    func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
+        if peerID.isGroup {
+            groupCoordinator.sendGroupMessage(marker, to: peerID)
+        } else {
+            privateConversationCoordinator.sendPrivateMessage(marker, to: peerID)
+        }
+    }
+
     func removeUntombstonedMediaMessage(withID messageID: String) {
-        let message = conversations.conversationsByID.values.lazy
-            .flatMap(\.messages)
-            .first { $0.id == messageID }
+        let message = conversations.message(withID: messageID)
         if let message, !isIncomingPrivateMessage(message) {
             mediaTransferCoordinator.cleanupOutgoingLocalFile(
                 forMessage: message
@@ -249,9 +286,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func removeOutgoingMediaMessage(withID messageID: String) {
-        let message = conversations.conversationsByID.values.lazy
-            .flatMap(\.messages)
-            .first { $0.id == messageID }
+        let message = conversations.message(withID: messageID)
         if let message {
             mediaTransferCoordinator.cleanupOutgoingLocalFile(
                 forMessage: message
@@ -273,14 +308,14 @@ extension ChatViewModel: ChatMediaTransferContext {
             completion(false)
             return
         }
-        let requestedIDs = Set(messageIDs)
         var payloadRelativePaths: [String: String] = [:]
-        for message in conversations.conversationsByID.values.lazy.flatMap(\.messages)
-        where requestedIDs.contains(message.id)
-            && isIncomingPrivateMessage(message) {
-            if let path = incomingMediaRelativePath(for: message) {
-                payloadRelativePaths[message.id] = path
+        for messageID in messageIDs {
+            guard let message = conversations.message(withID: messageID),
+                  isIncomingPrivateMessage(message),
+                  let path = incomingMediaRelativePath(for: message) else {
+                continue
             }
+            payloadRelativePaths[messageID] = path
         }
         persistence.persistDeletedPrivateMedia(
             messageIDs: messageIDs,
@@ -293,15 +328,19 @@ extension ChatViewModel: ChatMediaTransferContext {
         guard PrivateMediaMessageIdentity.isStableID(messageID) else {
             return false
         }
-        return privateChats.values.lazy.flatMap { $0 }.contains { message in
-            message.id == messageID && isIncomingPrivateMessage(message)
+        for convID in conversations.conversationIDs(forMessageID: messageID) {
+            guard case .direct = convID,
+                  let message = conversations.conversationsByID[convID]?.message(withID: messageID),
+                  isIncomingPrivateMessage(message) else {
+                continue
+            }
+            return true
         }
+        return false
     }
 
     func notifyMediaDeletionRefused(messageID: String) {
-        let owningPeerID = privateChats.first { _, messages in
-            messages.contains { $0.id == messageID }
-        }?.key
+        let owningPeerID = conversations.directPeerID(forMessageID: messageID)
         notifyPrivateMediaDeletionRefused(peerID: owningPeerID)
     }
 

@@ -99,6 +99,30 @@ private final class LockedDefaultsKeySetCache: @unchecked Sendable {
     }
 }
 
+/// Shared UserDefaults-backed string-set helper for pinned/muted inbox keys.
+private extension LockedDefaultsKeySetCache {
+    @discardableResult
+    func toggle(_ key: String, in defaults: UserDefaults) -> Bool {
+        var current = keys(in: defaults)
+        let nowPresent: Bool
+        if current.contains(key) {
+            current.remove(key)
+            nowPresent = false
+        } else {
+            current.insert(key)
+            nowPresent = true
+        }
+        persist(current, in: defaults)
+        return nowPresent
+    }
+
+    func remove(_ key: String, in defaults: UserDefaults) {
+        var current = keys(in: defaults)
+        guard current.remove(key) != nil else { return }
+        persist(current, in: defaults)
+    }
+}
+
 /// Persists pinned chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxPinnedChats {
     static let storageKey = "inbox.pinnedChatKeys"
@@ -114,23 +138,11 @@ enum InboxPinnedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        var keys = pinnedKeys(in: defaults)
-        let nowPinned: Bool
-        if keys.contains(key) {
-            keys.remove(key)
-            nowPinned = false
-        } else {
-            keys.insert(key)
-            nowPinned = true
-        }
-        cache.persist(keys, in: defaults)
-        return nowPinned
+        cache.toggle(key, in: defaults)
     }
 
     static func unpin(_ key: String, in defaults: UserDefaults = .standard) {
-        var keys = pinnedKeys(in: defaults)
-        guard keys.remove(key) != nil else { return }
-        cache.persist(keys, in: defaults)
+        cache.remove(key, in: defaults)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
@@ -141,6 +153,7 @@ enum InboxPinnedChats {
 /// Persists muted chat keys for the Chats inbox. Cleared on panic wipe.
 enum InboxMutedChats {
     static let storageKey = "inbox.mutedChatKeys"
+    static let didChangeNotification = Notification.Name("bitchat.inboxMutedChatsDidChange")
     private static let cache = LockedDefaultsKeySetCache(storageKey: storageKey)
 
     static func mutedKeys(in defaults: UserDefaults = .standard) -> Set<String> {
@@ -153,27 +166,19 @@ enum InboxMutedChats {
 
     @discardableResult
     static func toggle(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        var keys = mutedKeys(in: defaults)
-        let nowMuted: Bool
-        if keys.contains(key) {
-            keys.remove(key)
-            nowMuted = false
-        } else {
-            keys.insert(key)
-            nowMuted = true
-        }
-        cache.persist(keys, in: defaults)
-        return nowMuted
+        let result = cache.toggle(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        return result
     }
 
     static func unmute(_ key: String, in defaults: UserDefaults = .standard) {
-        var keys = mutedKeys(in: defaults)
-        guard keys.remove(key) != nil else { return }
-        cache.persist(keys, in: defaults)
+        cache.remove(key, in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
     static func clear(in defaults: UserDefaults = .standard) {
         cache.clear(in: defaults)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 }
 
@@ -269,6 +274,7 @@ final class PeerListModel {
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var refreshScheduled = false
     @ObservationIgnored private var dirtySections: RefreshSections = []
+    @ObservationIgnored private var lastVisibleDisplayNameRevision: UInt64 = 0
 
     init(
         chatViewModel: ChatViewModel,
@@ -287,6 +293,7 @@ final class PeerListModel {
         self.locationPresenceStore = locationPresenceStore ?? chatViewModel.locationPresenceStore
         self.favoritesProvider = favoritesProvider
         self.allPeers = chatViewModel.allPeers
+        self.lastVisibleDisplayNameRevision = chatViewModel.participantTracker.visibleDisplayNameRevision
 
         bind()
         refresh(sections: .all)
@@ -458,14 +465,40 @@ final class PeerListModel {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return inboxRows }
 
+        var directByPeerID: [PeerID: [Conversation]]?
+        var directByFingerprint: [String: [Conversation]]?
+
+        func ensureDirectIndexes() {
+            guard directByPeerID == nil else { return }
+            var byPeer: [PeerID: [Conversation]] = [:]
+            var byFP: [String: [Conversation]] = [:]
+            for (id, conversation) in conversations.conversationsByID {
+                guard case .direct(let handle) = id, !conversation.messages.isEmpty else { continue }
+                let peerID = handle.routingPeerID
+                byPeer[peerID, default: []].append(conversation)
+                if !peerID.isGroup, let fp = chatViewModel.getFingerprint(for: peerID) {
+                    byFP[fp, default: []].append(conversation)
+                }
+            }
+            directByPeerID = byPeer
+            directByFingerprint = byFP
+        }
+
         var results: [InboxChatRow] = []
+        results.reserveCapacity(inboxRows.count)
         for row in inboxRows {
             if row.displayName.localizedCaseInsensitiveContains(trimmed)
                 || row.subtitle.localizedCaseInsensitiveContains(trimmed) {
                 results.append(row)
                 continue
             }
-            if let snippet = latestMatchingMessageSnippet(for: row, query: trimmed) {
+            ensureDirectIndexes()
+            if let snippet = latestMatchingMessageSnippet(
+                for: row,
+                query: trimmed,
+                directByPeerID: directByPeerID ?? [:],
+                directByFingerprint: directByFingerprint ?? [:]
+            ) {
                 results.append(
                     InboxChatRow(
                         peerID: row.peerID,
@@ -488,38 +521,41 @@ final class PeerListModel {
         return results
     }
 
-    private func latestMatchingMessageSnippet(for row: InboxChatRow, query: String) -> String? {
-        var bestMessage: BitchatMessage?
-        let targetFingerprint = row.isGroup
-            ? nil
-            : (chatViewModel.getFingerprint(for: row.peerID) ?? (row.pinKey != row.peerID.id ? row.pinKey : nil))
-
-        for (id, conversation) in conversations.conversationsByID {
-            guard case .direct(let handle) = id else { continue }
-            let candidate = handle.routingPeerID
-            let matchesConversation: Bool
-            if row.isGroup {
-                matchesConversation = (candidate == row.peerID)
-            } else if candidate == row.peerID {
-                matchesConversation = true
-            } else if let targetFingerprint,
-                      chatViewModel.getFingerprint(for: candidate) == targetFingerprint {
-                matchesConversation = true
-            } else {
-                matchesConversation = false
+    private func latestMatchingMessageSnippet(
+        for row: InboxChatRow,
+        query: String,
+        directByPeerID: [PeerID: [Conversation]],
+        directByFingerprint: [String: [Conversation]]
+    ) -> String? {
+        var candidates: [Conversation] = []
+        if row.isGroup {
+            candidates = directByPeerID[row.peerID] ?? []
+        } else {
+            if let direct = directByPeerID[row.peerID] {
+                candidates.append(contentsOf: direct)
             }
-            guard matchesConversation else { continue }
+            let targetFingerprint = chatViewModel.getFingerprint(for: row.peerID)
+                ?? (row.pinKey != row.peerID.id ? row.pinKey : nil)
+            if let targetFingerprint, let byFP = directByFingerprint[targetFingerprint] {
+                for conversation in byFP where !candidates.contains(where: { $0 === conversation }) {
+                    candidates.append(conversation)
+                }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
 
+        var bestMessage: BitchatMessage?
+        for conversation in candidates {
             if let hit = conversation.messages.last(where: { message in
                 guard message.sender != "system",
                       MessageInteractionCodec.parseReaction(from: message.content) == nil else {
                     return false
                 }
-                let preview = MessageInteractionCodec.formattedPreview(
-                    for: message.content,
-                    sender: row.isGroup ? message.sender : nil
+                return MessageInteractionCodec.matchesFormattedPreview(
+                    content: message.content,
+                    sender: row.isGroup ? message.sender : nil,
+                    trimmedQuery: query
                 )
-                return preview.localizedCaseInsensitiveContains(query)
             }) {
                 if bestMessage == nil || hit.timestamp > bestMessage!.timestamp {
                     bestMessage = hit
@@ -563,6 +599,14 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
+        locationPresenceStore.$geoNicknames
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+            }
+            .store(in: &cancellables)
+
         conversations.$unreadConversations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -572,11 +616,13 @@ final class PeerListModel {
 
         // Direct-conversation changes reorder or create recent-chat and inbox
         // rows. Filtered to `.direct` so public-timeline traffic never
-        // triggers a rebuild, and scoped to `.recent`/`.inbox` so mesh and
-        // geohash rosters aren't rebuilt on every DM.
+        // triggers a rebuild, `.statusChanged` is ignored (delivery ticks don't
+        // affect inbox/recent rows), and scoped to `.recent`/`.inbox` so mesh
+        // and geohash rosters aren't rebuilt on every DM.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
+                if case .statusChanged = change { return }
                 guard case .direct = Self.changedConversationID(change) else { return }
                 self?.setNeedsRefresh([.recent, .inbox])
             }
@@ -599,6 +645,7 @@ final class PeerListModel {
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -627,6 +674,7 @@ final class PeerListModel {
         chatViewModel.nostrPeerRouteStore.$routes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                self?.groupInviteCandidateRevision &+= 1
                 self?.setNeedsRefresh([.mesh, .inbox])
             }
             .store(in: &cancellables)
@@ -634,7 +682,15 @@ final class PeerListModel {
         chatViewModel.participantTracker.$visiblePeople
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.geohash, .recent, .inbox])
+                guard let self else { return }
+                self.geohashParticipantRevision &+= 1
+                var sections: RefreshSections = [.geohash, .recent]
+                let displayNameRev = self.chatViewModel.participantTracker.visibleDisplayNameRevision
+                if displayNameRev != self.lastVisibleDisplayNameRevision {
+                    self.lastVisibleDisplayNameRevision = displayNameRev
+                    sections.insert(.inbox)
+                }
+                self.setNeedsRefresh(sections)
             }
             .store(in: &cancellables)
 
@@ -668,6 +724,13 @@ final class PeerListModel {
         refresh(sections: .all)
     }
 
+    /// Scoped refresh for the geohash people drawer without rebuilding mesh,
+    /// groups, recent chats, or inbox rows.
+    func refreshGeohashNow() {
+        dirtySections.remove(.geohash)
+        refresh(sections: .geohash)
+    }
+
     /// Coalesces bursts of triggers into one rebuild per main-queue turn: a
     /// participant event republishes the roster and the teleport set, and a
     /// mesh snapshot touches peers, unread and encryption state at once.
@@ -688,6 +751,11 @@ final class PeerListModel {
     }
 
     private func refresh(sections: RefreshSections) {
+        let unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        let groupNostrShortIDs: Set<String> = (sections.contains(.mesh) || sections.contains(.inbox))
+            ? chatViewModel.groupNostrShortPeerIDs()
+            : []
+
         let nextMeshRows: [MeshPeerRow]
         if sections.contains(.mesh) {
             let myPeerID = chatViewModel.meshService.myPeerID
@@ -704,13 +772,13 @@ final class PeerListModel {
                     peerID: peer.peerID,
                     displayName: isMe ? chatViewModel.nickname : peer.displayName,
                     isMe: isMe,
-                    hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID),
+                    hasUnread: chatViewModel.hasUnreadMessages(for: peer.peerID, unreadPeerIDs: unreadPeerIDs),
                     isBlocked: !isMe && chatViewModel.isPeerBlocked(peer.peerID),
                     isFavorite: peer.favoriteStatus?.isFavorite ?? false,
                     isConnected: peer.isConnected,
                     isReachable: peer.isReachable,
                     isNostrAvailable: peer.connectionState == .nostrAvailable
-                        || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID)),
+                        || (!isMe && chatViewModel.hasDirectNostrRoute(for: peer.peerID, precomputedGroupShortIDs: groupNostrShortIDs)),
                     encryptionStatus: chatViewModel.getEncryptionStatus(for: peer.peerID),
                     showsVerifiedBadgeWhenOffline: verifiedBadge,
                     showsVouchedBadge: vouchedBadge
@@ -727,10 +795,13 @@ final class PeerListModel {
                 }
             }
 
-            if self.meshRows != built { self.meshRows = built }
+            let meshChanged = self.meshRows != built
+            if meshChanged {
+                self.meshRows = built
+                groupInviteCandidateRevision &+= 1
+            }
             if reachableMeshPeerCount != meshCounts.reachable { reachableMeshPeerCount = meshCounts.reachable }
             if connectedMeshPeerCount != meshCounts.connected { connectedMeshPeerCount = meshCounts.connected }
-            groupInviteCandidateRevision &+= 1
             nextMeshRows = built
         } else {
             nextMeshRows = self.meshRows
@@ -739,9 +810,11 @@ final class PeerListModel {
         let nextGeohashPeople: [GeohashPersonRow]
         if sections.contains(.geohash) {
             let built = buildGeohashPeople()
-            if self.geohashPeople != built { self.geohashPeople = built }
+            if self.geohashPeople != built {
+                self.geohashPeople = built
+                geohashParticipantRevision &+= 1
+            }
             if visibleGeohashPeerCount != built.count { visibleGeohashPeerCount = built.count }
-            geohashParticipantRevision &+= 1
             nextGeohashPeople = built
         } else {
             nextGeohashPeople = self.geohashPeople
@@ -749,7 +822,7 @@ final class PeerListModel {
 
         let nextGroupRows: [GroupChatRow]
         if sections.contains(.groups) {
-            let built = buildGroupRows()
+            let built = buildGroupRows(unreadPeerIDs: unreadPeerIDs)
             if self.groupRows != built { self.groupRows = built }
             nextGroupRows = built
         } else {
@@ -757,12 +830,21 @@ final class PeerListModel {
         }
 
         if sections.contains(.recent) {
-            let built = buildRecentChatRows(meshRows: nextMeshRows, geohashPeople: nextGeohashPeople)
+            let built = buildRecentChatRows(
+                meshRows: nextMeshRows,
+                geohashPeople: nextGeohashPeople,
+                unreadPeerIDs: unreadPeerIDs
+            )
             if self.recentChatRows != built { self.recentChatRows = built }
         }
 
         if sections.contains(.inbox) {
-            let built = buildInboxRows(meshRows: nextMeshRows, groupRows: nextGroupRows)
+            let built = buildInboxRows(
+                meshRows: nextMeshRows,
+                groupRows: nextGroupRows,
+                unreadPeerIDs: unreadPeerIDs,
+                groupNostrShortIDs: groupNostrShortIDs
+            )
             if self.inboxRows != built { self.inboxRows = built }
         }
     }
@@ -779,7 +861,12 @@ final class PeerListModel {
         return fingerprint
     }
 
-    private func buildInboxRows(meshRows: [MeshPeerRow], groupRows: [GroupChatRow]) -> [InboxChatRow] {
+    private func buildInboxRows(
+        meshRows: [MeshPeerRow],
+        groupRows: [GroupChatRow],
+        unreadPeerIDs: Set<PeerID>,
+        groupNostrShortIDs: Set<String>
+    ) -> [InboxChatRow] {
         var rowsByKey: [String: InboxChatRow] = [:]
         let pinnedKeys = InboxPinnedChats.pinnedKeys()
         let mutedKeys = InboxMutedChats.mutedKeys()
@@ -875,6 +962,66 @@ final class PeerListModel {
             }
         }
 
+        // Shared builder for contacts from favorites and mutual-DM Nostr routes.
+        func makeContactInboxRow(
+            noiseKey: Data,
+            fingerprint: String,
+            fallbackNickname: String,
+            fallbackDate: Date,
+            isFavorite: Bool,
+            nostrAvailable: Bool
+        ) -> (targetPeerID: PeerID, row: InboxChatRow) {
+            let peerID = PeerID(hexData: noiseKey)
+            let meshRow = meshByFingerprint[fingerprint]
+            let targetPeerID = meshRow?.peerID ?? peerID
+
+            let directMsg = latestByPeerID[targetPeerID]
+            let fpMsg = latestByFingerprint[fingerprint]
+            let lastMsg: BitchatMessage?
+            switch (directMsg, fpMsg) {
+            case let (a?, b?): lastMsg = a.timestamp >= b.timestamp ? a : b
+            case let (a?, nil): lastMsg = a
+            case let (nil, b?): lastMsg = b
+            case (nil, nil): lastMsg = nil
+            }
+
+            let reachability: InboxChatRow.Reachability
+            if meshRow?.isConnected == true {
+                reachability = .meshConnected
+            } else if meshRow?.isReachable == true {
+                reachability = .meshReachable
+            } else if nostrAvailable {
+                reachability = .nostr
+            } else {
+                reachability = .offline
+            }
+
+            let fallbackSubtitle: String
+            switch reachability {
+            case .meshConnected: fallbackSubtitle = InboxStrings.nearbyBLE
+            case .meshReachable: fallbackSubtitle = InboxStrings.meshRelayed
+            case .nostr: fallbackSubtitle = InboxStrings.nostrReady
+            case .offline, .group: fallbackSubtitle = InboxStrings.offline
+            }
+
+            let row = InboxChatRow(
+                peerID: targetPeerID,
+                pinKey: fingerprint,
+                displayName: meshRow?.displayName ?? fallbackNickname,
+                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
+                lastActivity: lastMsg?.timestamp ?? fallbackDate,
+                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
+                isPinned: pinnedKeys.contains(fingerprint),
+                isMuted: mutedKeys.contains(fingerprint),
+                isGroup: false,
+                memberCount: 0,
+                isFavorite: isFavorite,
+                reachability: reachability,
+                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+            )
+            return (targetPeerID, row)
+        }
+
         // 2. Mutual favorites / invited friends (always shown in Inbox even before first message)
         var favoriteFingerprintByPeerID: [PeerID: String] = [:]
         for (noiseKey, rel) in favoritesProvider() where rel.isFavorite {
@@ -882,57 +1029,15 @@ final class PeerListModel {
             guard !chatViewModel.isPeerBlocked(peerID) else { continue }
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             favoriteFingerprintByPeerID[peerID] = fingerprint
-            let meshRow = meshByFingerprint[fingerprint]
-            let targetPeerID = meshRow?.peerID ?? peerID
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-
-            let directMsg = latestByPeerID[targetPeerID]
-            let fpMsg = latestByFingerprint[fingerprint]
-            let lastMsg: BitchatMessage?
-            switch (directMsg, fpMsg) {
-            case let (a?, b?):
-                lastMsg = a.timestamp >= b.timestamp ? a : b
-            case let (a?, nil):
-                lastMsg = a
-            case let (nil, b?):
-                lastMsg = b
-            case (nil, nil):
-                lastMsg = nil
-            }
-
-            let reachability: InboxChatRow.Reachability = {
-                if meshRow?.isConnected == true { return .meshConnected }
-                if meshRow?.isReachable == true { return .meshReachable }
-                if rel.isMutual && rel.hasValidNostrPublicKey { return .nostr }
-                return .offline
-            }()
-            let fallbackSubtitle: String = {
-                switch reachability {
-                case .meshConnected:
-                    return InboxStrings.nearbyBLE
-                case .meshReachable:
-                    return InboxStrings.meshRelayed
-                case .nostr:
-                    return InboxStrings.nostrReady
-                case .offline, .group:
-                    return InboxStrings.offline
-                }
-            }()
-            let row = InboxChatRow(
-                peerID: targetPeerID,
-                pinKey: fingerprint,
-                displayName: meshRow?.displayName ?? rel.peerNickname,
-                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
-                lastActivity: lastMsg?.timestamp ?? rel.lastUpdated,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
-                isPinned: pinnedKeys.contains(fingerprint),
-                isMuted: mutedKeys.contains(fingerprint),
-                isGroup: false,
-                memberCount: 0,
+            let (targetPeerID, row) = makeContactInboxRow(
+                noiseKey: noiseKey,
+                fingerprint: fingerprint,
+                fallbackNickname: rel.peerNickname,
+                fallbackDate: rel.lastUpdated,
                 isFavorite: true,
-                reachability: reachability,
-                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+                nostrAvailable: rel.isMutual && rel.hasValidNostrPublicKey
             )
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
             rowsByKey[fingerprint] = row
         }
 
@@ -943,56 +1048,16 @@ final class PeerListModel {
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             favoriteFingerprintByPeerID[peerID] = fingerprint
             if rowsByKey[fingerprint] != nil { continue }
-            let meshRow = meshByFingerprint[fingerprint]
-            let targetPeerID = meshRow?.peerID ?? peerID
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-
-            let directMsg = latestByPeerID[targetPeerID]
-            let fpMsg = latestByFingerprint[fingerprint]
-            let lastMsg: BitchatMessage?
-            switch (directMsg, fpMsg) {
-            case let (a?, b?):
-                lastMsg = a.timestamp >= b.timestamp ? a : b
-            case let (a?, nil):
-                lastMsg = a
-            case let (nil, b?):
-                lastMsg = b
-            case (nil, nil):
-                lastMsg = nil
-            }
-
-            let reachability: InboxChatRow.Reachability = {
-                if meshRow?.isConnected == true { return .meshConnected }
-                if meshRow?.isReachable == true { return .meshReachable }
-                return .nostr
-            }()
-            let fallbackSubtitle: String = {
-                switch reachability {
-                case .meshConnected:
-                    return InboxStrings.nearbyBLE
-                case .meshReachable:
-                    return InboxStrings.meshRelayed
-                case .nostr:
-                    return InboxStrings.nostrReady
-                case .offline, .group:
-                    return InboxStrings.offline
-                }
-            }()
-            rowsByKey[fingerprint] = InboxChatRow(
-                peerID: targetPeerID,
-                pinKey: fingerprint,
-                displayName: meshRow?.displayName ?? route.peerNickname,
-                subtitle: lastMsg.map { MessageInteractionCodec.formattedPreview(for: $0.content) } ?? fallbackSubtitle,
-                lastActivity: lastMsg?.timestamp ?? route.updatedAt,
-                hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID),
-                isPinned: pinnedKeys.contains(fingerprint),
-                isMuted: mutedKeys.contains(fingerprint),
-                isGroup: false,
-                memberCount: 0,
+            let (targetPeerID, row) = makeContactInboxRow(
+                noiseKey: noiseKey,
+                fingerprint: fingerprint,
+                fallbackNickname: route.peerNickname,
+                fallbackDate: route.updatedAt,
                 isFavorite: false,
-                reachability: reachability,
-                disappearingTimer: chatViewModel.disappearingTimer(for: targetPeerID)
+                nostrAvailable: true
             )
+            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+            rowsByKey[fingerprint] = row
         }
 
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)
@@ -1011,7 +1076,7 @@ final class PeerListModel {
             let reachability: InboxChatRow.Reachability = {
                 if meshRow?.isConnected == true { return .meshConnected }
                 if meshRow?.isReachable == true { return .meshReachable }
-                if peerID.isGeoDM || chatViewModel.hasDirectNostrRoute(for: peerID) { return .nostr }
+                if peerID.isGeoDM || chatViewModel.hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: groupNostrShortIDs) { return .nostr }
                 return .offline
             }()
             rowsByKey[key] = InboxChatRow(
@@ -1020,7 +1085,7 @@ final class PeerListModel {
                 displayName: meshRow?.displayName ?? displayName(for: peerID),
                 subtitle: MessageInteractionCodec.formattedPreview(for: lastMsg.content),
                 lastActivity: lastMsg.timestamp,
-                hasUnread: chatViewModel.hasUnreadMessages(for: peerID),
+                hasUnread: chatViewModel.hasUnreadMessages(for: peerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(key),
                 isMuted: mutedKeys.contains(key),
                 isGroup: false,
@@ -1048,7 +1113,8 @@ final class PeerListModel {
     /// private-chat coordinators consolidate on open.
     private func buildRecentChatRows(
         meshRows: [MeshPeerRow],
-        geohashPeople: [GeohashPersonRow]
+        geohashPeople: [GeohashPersonRow],
+        unreadPeerIDs: Set<PeerID>
     ) -> [RecentChatRow] {
         // A conversation can be keyed by the stable Noise peer ID while the
         // roster lists the ephemeral one — compare fingerprints too.
@@ -1098,7 +1164,7 @@ final class PeerListModel {
                 RecentChatRow(
                     peerID: candidate.peerID,
                     displayName: displayName(for: candidate.peerID),
-                    hasUnread: chatViewModel.hasUnreadMessages(for: candidate.peerID),
+                    hasUnread: chatViewModel.hasUnreadMessages(for: candidate.peerID, unreadPeerIDs: unreadPeerIDs),
                     lastActivity: candidate.lastActivity
                 )
             }
@@ -1129,7 +1195,7 @@ final class PeerListModel {
         }
     }
 
-    private func buildGroupRows() -> [GroupChatRow] {
+    private func buildGroupRows(unreadPeerIDs: Set<PeerID>) -> [GroupChatRow] {
         let myFingerprint = chatViewModel.meshService.noiseIdentityFingerprint()
         return chatViewModel.groupStore.groups.map { group in
             GroupChatRow(
@@ -1137,7 +1203,7 @@ final class PeerListModel {
                 name: group.name,
                 memberCount: group.members.count,
                 isCreator: group.creatorFingerprint == myFingerprint,
-                hasUnread: chatViewModel.hasUnreadMessages(for: group.peerID)
+                hasUnread: chatViewModel.hasUnreadMessages(for: group.peerID, unreadPeerIDs: unreadPeerIDs)
             )
         }
     }
@@ -1164,7 +1230,7 @@ final class PeerListModel {
 
     private func currentGeohashIdentityHex() -> String? {
         guard case .location(let channel) = locationChannelsModel.selectedChannel,
-              let identity = try? chatViewModel.idBridge.deriveIdentity(forGeohash: channel.geohash) else {
+              let identity = chatViewModel.geohashIdentity(for: channel.geohash) else {
             return nil
         }
 

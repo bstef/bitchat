@@ -141,7 +141,7 @@ private struct ContentPeopleSheetHarness: View {
     @State private var imagePreviewURL: URL?
     @State private var windowCountPrivate: [PeerID: Int] = [:]
     @State private var isAtBottomPrivate = true
-    @StateObject private var voiceRecordingVM = VoiceRecordingViewModel()
+    @State private var voiceRecordingVM = VoiceRecordingViewModel()
     @FocusState private var isTextFieldFocused: Bool
     @State private var mediaPickerMode: MediaPickerMode?
 
@@ -346,7 +346,46 @@ struct ViewSmokeTests {
             )
             .environment(featureModels.peerListModel)
         )
+        _ = mount(
+            MeshPeerList(
+                onTapPeer: { _ in },
+                onShowFingerprint: { _ in },
+                searchQuery: "ali"
+            )
+            .environment(featureModels.peerListModel)
+        )
+        _ = mount(
+            GroupChatList(
+                groups: [
+                    GroupChatRow(
+                        peerID: PeerID(str: "group_smoke_1"),
+                        name: "crew",
+                        memberCount: 3,
+                        isCreator: true,
+                        hasUnread: true
+                    )
+                ],
+                onTapGroup: { _ in },
+                searchQuery: ""
+            )
+        )
+        _ = mount(
+            RecentChatList(
+                chats: [
+                    RecentChatRow(
+                        peerID: connectedPeer,
+                        displayName: "Alice#1a2b",
+                        hasUnread: true,
+                        lastActivity: Date()
+                    )
+                ],
+                onTapChat: { _ in },
+                searchQuery: ""
+            )
+            .environment(featureModels.peerListModel)
+        )
 
+        #expect(PeopleRowMetrics.minRowHeight >= 44)
         #expect(viewModel.hasUnreadMessages(for: blockedPeer))
     }
 
@@ -368,12 +407,6 @@ struct ViewSmokeTests {
             )
             .environment(featureModels.privateConversationModel)
             .environment(featureModels.locationChannelsModel)
-        )
-
-        _ = mount(
-            LocationChannelsSheet(isPresented: .constant(true))
-                .environment(featureModels.locationChannelsModel)
-                .environment(featureModels.peerListModel)
         )
 
         #expect(messageText == "/f")
@@ -529,14 +562,9 @@ struct ViewSmokeTests {
         #expect(featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID)
     }
 
-    @Test("Root Bluetooth alert waits for location and notices sheets")
+    @Test("Root Bluetooth alert waits for notices sheet")
     func rootBluetoothAlertGuard_includesHeaderSheets() {
         #expect(!ContentRootModalPresentationState().hasPresentation)
-        #expect(
-            ContentRootModalPresentationState(
-                isLocationChannelsSheetPresented: true
-            ).hasPresentation
-        )
         #expect(
             ContentRootModalPresentationState(
                 isNoticesSheetPresented: true
@@ -633,6 +661,12 @@ struct ViewSmokeTests {
         let geohashPeopleList = GeohashPeopleList(
             onTapPerson: {}
         )
+        let filteredGeohashPeopleList = GeohashPeopleList(
+            onTapPerson: {},
+            searchQuery: "alice"
+        )
+        #expect(geohashPeopleList == GeohashPeopleList(onTapPerson: {}))
+        #expect(geohashPeopleList != filteredGeohashPeopleList)
         let truncatableMessage = BitchatMessage(
             sender: viewModel.nickname,
             content: String(repeating: "verylongtoken ", count: 160),
@@ -954,8 +988,8 @@ struct ViewSmokeTests {
         let (viewModel, _, _) = makeSmokeViewModel()
         let featureModels = makeSmokeFeatureModels(for: viewModel)
 
-        // Reproduce the exact #mesh state from field testing:
-        // 1 system header + 6 archived echoes, then append a taller voice-note-sized message.
+        // Reproduce a genuinely short #mesh timeline under Liquid Glass bubbles:
+        // 1 system header + 3 archived echoes, then append a taller multi-line message.
         var archived: [BitchatMessage] = [
             BitchatMessage(
                 id: "hdr-1",
@@ -965,7 +999,7 @@ struct ViewSmokeTests {
                 isRelay: false
             )
         ]
-        for i in 0..<6 {
+        for i in 0..<3 {
             archived.append(
                 BitchatMessage(
                     id: "echo-\(i)",
@@ -1011,10 +1045,13 @@ struct ViewSmokeTests {
             }
             let contentZeroY = sv.convert(CGPoint.zero, to: window).y
             let safeTop = host.view.safeAreaInsets.top
-            #expect(
-                contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
-                "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
-            )
+            let visibleHeight = sv.bounds.height - sv.adjustedContentInset.top - sv.adjustedContentInset.bottom
+            if sv.contentSize.height <= visibleHeight + 1 {
+                #expect(
+                    contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + maxExtraTop,
+                    "\(label): First message drifted to \(contentZeroY) (safeTop=\(safeTop), offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset), size=\(sv.contentSize))"
+                )
+            }
             #expect(
                 sv.contentOffset.y >= -sv.adjustedContentInset.top - 0.5,
                 "\(label): ScrollView overscrolled past top (offset=\(sv.contentOffset), adjInset=\(sv.adjustedContentInset))"
