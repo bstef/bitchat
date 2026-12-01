@@ -16,6 +16,7 @@ protocol ChatGroupContext: AnyObject {
     var myPeerID: PeerID { get }
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
+    var isStealthMode: Bool { get }
     var groupStore: GroupStore { get }
     var groupOutboxStore: GroupOutboxStore? { get }
 
@@ -64,7 +65,7 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
     // MARK: Conversation intents (group chats are direct-keyed)
@@ -94,6 +95,7 @@ extension ChatGroupContext {
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
         notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
     }
+    var isStealthMode: Bool { PrivacyModeSettings.mode == .stealth }
     var groupOutboxStore: GroupOutboxStore? { nil }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
@@ -110,7 +112,7 @@ extension ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
         completion(true)
@@ -310,7 +312,7 @@ extension ChatViewModel: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard let nostrTransport = messageRouter.nostrTransport else {
             completion(false)
