@@ -1,3 +1,4 @@
+import BitFoundation
 import Testing
 import Foundation
 import ImageIO
@@ -242,6 +243,95 @@ struct ImageUtilsTests {
     }
 
     @Test
+    func imageDownsampler_purgeCanonicalizesSymlinksAndBlocksInFlightStore() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-race-\(UUID().uuidString)")
+        let aliasDir = makeTemporaryDirectoryURL("image-purge-alias-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: aliasDir)
+        }
+        try FileManager.default.createDirectory(at: aliasDir, withIntermediateDirectories: true)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+        let symlinkURL = aliasDir.appendingPathComponent(fileURL.lastPathComponent)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: fileURL)
+
+        let decoded = cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+            cache.purge(url: symlinkURL)
+        }
+        #expect(decoded != nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: symlinkURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_purgeViaSymlinkedParentAfterUnlinkEvictsAndBlocksInFlightStore() throws {
+        let baseDir = makeTemporaryDirectoryURL("image-purge-parent-symlink-\(UUID().uuidString)")
+        let realDir = baseDir.appendingPathComponent("real", isDirectory: true)
+        let symlinkDir = baseDir.appendingPathComponent("alias", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let imageBytes = TestImageFixtures.makePNG(width: 128, height: 128)
+        let pinnedDate = Date(timeIntervalSince1970: 1_700_000_123)
+        let fileURL = realDir.appendingPathComponent("target.png")
+        let aliasURL = symlinkDir.appendingPathComponent("target.png")
+
+        try imageBytes.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+
+        let warmed = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === warmed)
+        #expect(cache._test_trackedKeyCount == 1)
+
+        // Unlink first, then purge via the symlinked parent path.
+        try FileManager.default.removeItem(at: fileURL)
+        cache.purge(url: aliasURL)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        // Re-create with identical size+mtime inside onDecodedBeforeStore after unlinking
+        // and purging via aliasURL so only the bumped per-path generation blocks store().
+        try imageBytes.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+
+        let decoded = cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+            try? FileManager.default.removeItem(at: fileURL)
+            cache.purge(url: aliasURL)
+            try? imageBytes.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+        }
+        #expect(decoded != nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        try FileManager.default.removeItem(at: fileURL)
+        ImageDownsampler.purge(url: aliasURL)
+        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_purgingOverCapUnrelatedPathsDoesNotBumpWipeGeneration() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-cap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let targetURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+
+        let decoded = cache.loadDownsampledImage(from: targetURL, maxPixelSize: 64) {
+            for i in 0..<1_050 {
+                cache.purge(url: dir.appendingPathComponent("unrelated-\(i).png"))
+            }
+        }
+        let image = try #require(decoded)
+        #expect(cache.cachedImage(for: targetURL, maxPixelSize: 64) === image)
+        #expect(cache._test_trackedPathCount == 1)
+    }
+
+    @Test
     func imageDownsampler_evictionCleansUpTrackedKeysWithoutOrphans() throws {
         let dir = makeTemporaryDirectoryURL("image-evict-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -408,4 +498,117 @@ struct ImageUtilsTests {
         let matches = outputURL.lastPathComponent.range(of: pattern, options: .regularExpression) != nil
         #expect(matches)
     }
+
+    @Test
+    func outgoingMediaFilename_usesUTCGregorianCalendarWithPOSIXLocale() async throws {
+        let winterDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let summerDate = Date(timeIntervalSince1970: 1_782_950_399) // 2026-07-01T23:59:59Z
+
+        #expect(OutgoingMediaFilename.utcCalendar.identifier == .gregorian)
+        #expect(OutgoingMediaFilename.utcCalendar.locale?.identifier == "en_US_POSIX")
+        #expect(OutgoingMediaFilename.utcCalendar.timeZone.secondsFromGMT(for: winterDate) == 0)
+        #expect(OutgoingMediaFilename.utcCalendar.timeZone.secondsFromGMT(for: summerDate) == 0)
+
+        let vectors: [(TimeInterval, String)] = [
+            (1_709_251_199, "20240229_235959"),
+            (1_782_950_399, "20260701_235959"),
+            (1_796_256_309, "20261203_000509"),
+            (1_798_761_599, "20261231_235959"),
+            (1_798_761_600, "20270101_000000")
+        ]
+        for (epoch, expectedStamp) in vectors {
+            let date = Date(timeIntervalSince1970: epoch)
+            #expect(OutgoingMediaFilename.utcTimestampString(from: date) == expectedStamp)
+        }
+
+        let fixedUUID = try #require(UUID(uuidString: "1CC2760D-76AA-40C3-8013-C7FAA6C2EF99"))
+        #expect(
+            OutgoingMediaFilename.imageFileName(date: winterDate, uuid: fixedUUID)
+                == "img_20261203_000509_1CC2760D-76AA-40C3-8013-C7FAA6C2EF99.jpg"
+        )
+        #expect(
+            OutgoingMediaFilename.voiceNoteFileName(date: winterDate, uuid: fixedUUID)
+                == "voice_20261203_000509_1CC2760D-76AA-40C3-8013-C7FAA6C2EF99.m4a"
+        )
+
+        let concurrentResults = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    OutgoingMediaFilename.utcTimestampString(from: winterDate)
+                }
+            }
+            var collected: [String] = []
+            for await result in group {
+                collected.append(result)
+            }
+            return collected
+        }
+        #expect(concurrentResults == Array(repeating: "20261203_000509", count: 16))
+    }
+
+    @Test
+    func processImage_usesUTCTimestampAndPreservesWireIdentity() throws {
+        let sourceDir = makeTemporaryDirectoryURL("image-utc-src-\(UUID().uuidString)")
+        let outputDir = makeTemporaryDirectoryURL("image-utc-out-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: outputDir)
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let sourceURL = try writeSourcePNG(size: CGSize(width: 64, height: 64), to: sourceDir)
+        let outputURL = try ImageUtils.processImage(
+            at: sourceURL,
+            maxDimension: 64,
+            outputDirectory: outputDir,
+            now: fixedDate
+        )
+        let fileName = outputURL.lastPathComponent
+
+        let pattern = #"^img_20261203_000509_[0-9A-Fa-f-]+\.jpg$"#
+        #expect(fileName.range(of: pattern, options: .regularExpression) != nil)
+        let uuidToken = String(fileName.dropFirst("img_20261203_000509_".count).dropLast(".jpg".count))
+        #expect(UUID(uuidString: uuidToken) != nil)
+        #expect(BitchatMessage.isSafeMediaFilename(fileName))
+
+        let prepared = try ChatMediaPreparation.prepareProcessedImagePacket(at: outputURL)
+        let encoded = try #require(prepared.packet.encode())
+        let decoded = try #require(BitchatFilePacket.decode(encoded))
+        #expect(decoded.fileName == fileName)
+
+        let stableID = PrivateMediaMessageIdentity.stableID(
+            for: decoded,
+            senderPeerID: PeerID(str: "0011223344556677"),
+            recipientPeerID: PeerID(str: "8899aabbccddeeff")
+        )
+        #expect(stableID != nil)
+    }
+
+    #if os(iOS)
+    @Test
+    func processUIImage_usesUTCTimestampInOutgoingFilename() throws {
+        let outputDir = makeTemporaryDirectoryURL("image-uiimage-utc-out-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format)
+        let image = renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(origin: .zero, size: CGSize(width: 64, height: 64)))
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let outputURL = try ImageUtils.processImage(
+            image,
+            maxDimension: 64,
+            outputDirectory: outputDir,
+            now: fixedDate
+        )
+
+        let pattern = #"^img_20261203_000509_[0-9A-Fa-f-]+\.jpg$"#
+        #expect(outputURL.lastPathComponent.range(of: pattern, options: .regularExpression) != nil)
+    }
+    #endif
 }

@@ -1,4 +1,5 @@
 import Combine
+import os
 import XCTest
 @testable import bitchat
 
@@ -557,6 +558,31 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "chat-messages") { _ in }
         XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "chat-messages"))
+    }
+
+    func test_hasFollowedAuthors_opensDefaultRelayPolicyWithoutPermissionOrFavorites() async throws {
+        let followedSubject = CurrentValueSubject<Bool, Never>(false)
+        let context = makeContext(
+            permission: .denied,
+            favorites: [],
+            hasFollowedAuthorsSubject: followedSubject
+        )
+        let filter = NostrFilter.authorNotes([String(repeating: "b", count: 64)])
+
+        XCTAssertFalse(context.manager.allowDefaultRelays)
+        context.manager.subscribe(filter: filter, id: "homefeed-following-test") { _ in }
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "homefeed-following-test"))
+
+        followedSubject.send(true)
+        let policyOpened = await waitUntil { context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyOpened)
+
+        context.manager.subscribe(filter: filter, id: "homefeed-following-test") { _ in }
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "homefeed-following-test"))
+
+        followedSubject.send(false)
+        let policyClosed = await waitUntil { !context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyClosed)
     }
 
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
@@ -2533,6 +2559,45 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(counter.count, 1)
     }
 
+    func test_inboundDedup_reRecordedEventIsNotEvictedBeforeOlderKeys() {
+        let router = InboundFrameRouter()
+        let relayURL = "wss://dedup-order.example"
+        func record(_ subscriptionID: String, _ eventID: String) {
+            guard case .proceed(let epoch, let generation) = router.precheckInboundEvent(
+                subscriptionID: subscriptionID,
+                eventID: eventID,
+                relayUrl: relayURL
+            ) else {
+                return XCTFail("\(eventID) was already recorded")
+            }
+            _ = router.recordVerifiedInboundEvent(
+                subscriptionID: subscriptionID,
+                eventID: eventID,
+                expectedResetEpoch: epoch,
+                expectedGeneration: generation
+            )
+        }
+        let limit = TransportConfig.nostrInboundEventDedupCap
+        let olderCount = limit - TransportConfig.nostrInboundEventDedupTrimTarget + 100
+
+        // The same subscription ID is closed and opened again, and a relay
+        // sends the same stored event again.
+        record("courier", "replayed")
+        router.removeRecentInboundEvents(forSubscriptionID: "courier")
+        for index in 0..<olderCount { record("other", "older-\(index)") }
+        record("courier", "replayed")
+        // One key over the cap trims the oldest keys, not the newer one.
+        for index in 0..<(limit - olderCount) { record("other", "newer-\(index)") }
+
+        guard case .duplicate = router.precheckInboundEvent(
+            subscriptionID: "courier",
+            eventID: "replayed",
+            relayUrl: relayURL
+        ) else {
+            return XCTFail("The re-recorded event was evicted before older keys")
+        }
+    }
+
     private func makeEventCopy(
         from base: NostrEvent,
         content: String? = nil,
@@ -2642,7 +2707,7 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     @MainActor
-    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async {
+    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async throws {
         let relayURL = "wss://keepalive-double-pong.example"
         let context = makeContext(permission: .denied)
         context.manager.ensureConnections(to: [relayURL])
@@ -2650,9 +2715,7 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
-        guard let connection = context.sessionFactory.latestConnection(for: relayURL) else {
-            return XCTFail("Expected relay connection")
-        }
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
 
         // Simulate CFNetwork invoking pongReceiveHandler twice on a background queue:
         // first a pong, then a stale error from concurrent teardown/race.
@@ -2661,7 +2724,7 @@ final class NostrRelayManagerTests: XCTestCase {
 
         let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(firstPingSent)
-        let firstHandler = connection.popPendingPingHandler()
+        let firstHandler = try XCTUnwrap(connection.popPendingPingHandler())
         let transientError = NSError(
             domain: NSURLErrorDomain,
             code: NSURLErrorNetworkConnectionLost,
@@ -2669,8 +2732,8 @@ final class NostrRelayManagerTests: XCTestCase {
         )
         await withCheckedContinuation { done in
             DispatchQueue.global().async {
-                firstHandler?(nil)
-                firstHandler?(transientError)
+                firstHandler(nil)
+                firstHandler(transientError)
                 done.resume()
             }
         }
@@ -2681,17 +2744,18 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
         XCTAssertEqual(context.scheduler.scheduled.count, 0)
 
-        // Now fail the second keepalive ping twice; must disconnect cleanly once.
-        let secondHandler = connection.popPendingPingHandler()
+        // Now fail the second keepalive ping twice; must disconnect and cancel cleanly once.
+        let secondHandler = try XCTUnwrap(connection.popPendingPingHandler())
         await withCheckedContinuation { done in
             DispatchQueue.global().async {
-                secondHandler?(transientError)
-                secondHandler?(transientError)
+                secondHandler(transientError)
+                secondHandler(transientError)
                 done.resume()
             }
         }
 
         let disconnected = await waitUntil {
+            connection.cancelCallCount == 1 &&
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
             context.scheduler.scheduled.count == 1
         }
@@ -2700,7 +2764,7 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     @MainActor
-    func test_keepalivePing_staleCallbackAfterRetryDoesNotAffectNewConnection() async {
+    func test_keepalivePing_staleCallbackAfterRetryDoesNotAffectNewConnection() async throws {
         let relayURL = "wss://keepalive-stale-retry.example"
         let context = makeContext(permission: .denied)
         context.manager.ensureConnections(to: [relayURL])
@@ -2708,15 +2772,13 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
-        guard let oldConnection = context.sessionFactory.latestConnection(for: relayURL) else {
-            return XCTFail("Expected initial connection")
-        }
+        let oldConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
 
         oldConnection.deferPingCompletions = true
         context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
         let pingSent = await waitUntil { oldConnection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(pingSent)
-        let staleHandler = oldConnection.popPendingPingHandler()
+        let staleHandler = try XCTUnwrap(oldConnection.popPendingPingHandler())
 
         // Replace the connection before the old keepalive ping responds.
         context.manager.retryConnection(to: relayURL)
@@ -2728,7 +2790,7 @@ final class NostrRelayManagerTests: XCTestCase {
         let newConnection = context.sessionFactory.latestConnection(for: relayURL)
 
         // Resolving the stale ping with an error must not tear down the replacement socket.
-        staleHandler?(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        staleHandler(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
         try? await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertTrue(context.sessionFactory.latestConnection(for: relayURL) === newConnection)
@@ -2736,7 +2798,78 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     @MainActor
-    func test_keepalivePing_blackholedPongTimesOutAndDisconnectsDeadCircuit() async {
+    func test_keepalivePing_sameConnectionSupersessionIgnoresStaleCallback() async throws {
+        let relayURL = "wss://keepalive-same-conn-supersede.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+
+        connection.deferPingCompletions = true
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(firstPingSent)
+        let supersededHandler = try XCTUnwrap(connection.popPendingPingHandler())
+
+        // Supersede the in-flight keepalive on the SAME connection instance (as
+        // `timeoutConfirmedSend` does when probing a live relay immediately).
+        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(secondPingSent)
+        let activeHandler = try XCTUnwrap(connection.popPendingPingHandler())
+
+        // Failing the superseded ping must not disconnect or cancel the still-live
+        // connection; succeeding the active ping must keep the keepalive chain going.
+        supersededHandler(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        activeHandler(nil)
+
+        let thirdPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(thirdPingSent)
+        XCTAssertEqual(connection.cancelCallCount, 0)
+        XCTAssertTrue(context.sessionFactory.latestConnection(for: relayURL) === connection)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+        XCTAssertEqual(context.scheduler.scheduled.count, 0)
+    }
+
+    func test_urlSessionWebSocketTaskAdapter_oneShotPingHandlerInvokesAtMostOnce() async {
+        let recordedErrors = OSAllocatedUnfairLock(initialState: [Int?]())
+        let guarded = URLSessionWebSocketTaskAdapter.makeOneShotPingHandler { error in
+            recordedErrors.withLock { errors in
+                errors.append((error as NSError?)?.code)
+            }
+        }
+
+        let transientError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+        guarded(nil)
+        guarded(transientError)
+        guarded(transientError)
+        XCTAssertEqual(recordedErrors.withLock { $0 }, [nil])
+
+        let concurrentState = OSAllocatedUnfairLock(initialState: (count: 0, firstCode: Int?.none))
+        let concurrentGuarded = URLSessionWebSocketTaskAdapter.makeOneShotPingHandler { error in
+            concurrentState.withLock { state in
+                state.count += 1
+                state.firstCode = (error as NSError?)?.code
+            }
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    concurrentGuarded(transientError)
+                }
+            }
+        }
+        let (finalCount, finalCode) = concurrentState.withLock { ($0.count, $0.firstCode) }
+        XCTAssertEqual(finalCount, 1)
+        XCTAssertEqual(finalCode, NSURLErrorNetworkConnectionLost)
+    }
+
+    @MainActor
+    func test_keepalivePing_blackholedPongTimesOutAndDisconnectsDeadCircuit() async throws {
         let relayURL = "wss://keepalive-pong-timeout.example"
         let context = makeContext(permission: .denied)
         context.manager.ensureConnections(to: [relayURL])
@@ -2744,9 +2877,7 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
-        guard let connection = context.sessionFactory.latestConnection(for: relayURL) else {
-            return XCTFail("Expected relay connection")
-        }
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
 
         // Simulate a blackholed Tor circuit where `sendPing` never calls back.
         connection.deferPingCompletions = true
@@ -2759,9 +2890,10 @@ final class NostrRelayManagerTests: XCTestCase {
         let pingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(pingSent)
 
-        // Without invoking the pong handler, the bounded pong timeout must disconnect
-        // the relay and schedule reconnect.
+        // Without invoking the pong handler, the bounded pong timeout must cancel
+        // the dead socket, disconnect the relay, and schedule reconnect.
         let disconnected = await waitUntil {
+            connection.cancelCallCount == 1 &&
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
             context.scheduler.scheduled.count == 1
         }
@@ -2809,6 +2941,533 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(reconnected)
     }
 
+    @MainActor
+    func test_torWillRestart_disconnectsActiveRelaysAndReconnectsAfterTorDidBecomeReady() async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let initialConnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount &&
+            context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(initialConnected)
+
+        context.manager.subscribe(filter: makeFilter(), id: "tor-restart-sub", relayUrls: nil) { _ in }
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let subSentInitially = await waitUntil {
+            context.sessionFactory.latestConnection(for: defaultURL)?.sentStrings.contains {
+                $0.contains("\"REQ\",\"tor-restart-sub\"")
+            } == true
+        }
+        XCTAssertTrue(subSentInitially)
+        let initialConnections = NostrRelayManager.builtInRelayURLs.compactMap {
+            context.sessionFactory.latestConnection(for: $0)
+        }
+        XCTAssertEqual(initialConnections.count, expectedDefaultRelayCount)
+
+        // Simulate Tor restarting (e.g., Wi-Fi <-> Cellular interface switch).
+        context.torWaiter.isReady = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let tornDown = await waitUntil {
+            !context.manager.isConnected &&
+            !context.manager.isDMRelayConnected &&
+            initialConnections.allSatisfy { $0.cancelCallCount >= 1 }
+        }
+        XCTAssertTrue(tornDown)
+        XCTAssertTrue(context.manager.relays.allSatisfy { $0.reconnectAttempts == 0 && $0.lastError == nil })
+
+        // Complete Tor restart and verify fresh relay sockets + subscription replay.
+        context.torWaiter.isReady = true
+        context.torWaiter.resolve(true)
+        center.post(name: .TorDidBecomeReady, object: nil)
+
+        let reconnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.allSatisfy(\.isConnected) &&
+            context.sessionFactory.latestConnection(for: defaultURL)?.sentStrings.contains {
+                $0.contains("\"REQ\",\"tor-restart-sub\"")
+            } == true
+        }
+        XCTAssertTrue(reconnected)
+        let replacementConnections = NostrRelayManager.builtInRelayURLs.compactMap {
+            context.sessionFactory.latestConnection(for: $0)
+        }
+        XCTAssertEqual(replacementConnections.count, expectedDefaultRelayCount)
+        for (oldConn, newConn) in zip(initialConnections, replacementConnections) {
+            XCTAssertFalse(oldConn === newConn)
+        }
+    }
+
+    @MainActor
+    func test_torWillRestart_withQueuedSubscriptionWhileRestarting_reconnectsBothDefaultAndQueuedRelays() async {
+        let center = NotificationCenter()
+        let geoURL = "wss://geo-during-restart.example"
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let initialConnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(initialConnected)
+
+        context.torWaiter.isReady = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let disconnected = await waitUntil {
+            !context.manager.isConnected
+        }
+        XCTAssertTrue(disconnected)
+
+        // Queue a geohash subscription while Tor is mid-restart.
+        context.manager.subscribe(filter: makeFilter(), id: "geo-restart-sub", relayUrls: [geoURL]) { _ in }
+
+        // Tor finishes restarting via TorDidBecomeReady; both geoURL and default relays must come up.
+        context.torWaiter.isReady = true
+        context.torWaiter.resolve(true)
+        center.post(name: .TorDidBecomeReady, object: nil)
+
+        let allReconnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.contains(where: { $0.url == geoURL && $0.isConnected })
+        }
+        XCTAssertTrue(allReconnected)
+    }
+
+    @MainActor
+    func test_torWillRestart_inDirectMode_doesNotDisconnectActiveRelays() async {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: false,
+            torEnforced: false,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let connected = await waitUntil {
+            context.manager.isDMRelayConnected
+        }
+        XCTAssertTrue(connected)
+        let initialConnections = context.sessionFactory.allConnections
+
+        center.post(name: .TorWillRestart, object: nil)
+        await drainMainQueue()
+
+        XCTAssertTrue(context.manager.isDMRelayConnected)
+        XCTAssertTrue(initialConnections.allSatisfy { $0.cancelCallCount == 0 })
+    }
+
+    @MainActor
+    func test_torWillRestart_clearsRelayBackoffAndTorDidBecomeReadyRecoversWithPendingQueue() async throws {
+        let center = NotificationCenter()
+        let queuedURL = "wss://queued-during-restart.example"
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == defaultURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        // Put one relay into backoff with an error before Tor restarts.
+        let failingConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: defaultURL))
+        failingConnection.fail(error: URLError(.networkConnectionLost))
+        let enteredBackoff = await waitUntil {
+            guard let relay = context.manager.relays.first(where: { $0.url == defaultURL }) else {
+                return false
+            }
+            return relay.reconnectAttempts == 1 && relay.lastError != nil && relay.nextReconnectTime != nil
+        }
+        XCTAssertTrue(enteredBackoff)
+
+        // Background across `.TorWillRestart` so `handleTorWillRestart()` tears
+        // down sockets and clears backoff WITHOUT queuing default relays into
+        // `pendingTorConnectionURLs`.
+        context.torForeground.value = false
+        context.torWaiter.isReady = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let clearedBackoff = await waitUntil {
+            !context.manager.isConnected &&
+            context.manager.relays.allSatisfy {
+                $0.reconnectAttempts == 0 && $0.lastError == nil && $0.nextReconnectTime == nil
+            }
+        }
+        XCTAssertTrue(clearedBackoff)
+
+        // Return to foreground and queue ONLY `queuedURL` into `pendingTorConnectionURLs`
+        // (leaving default relays absent from `pending`). Signaling readiness strictly via
+        // `.TorDidBecomeReady` (without resolving `torWaiter`) proves `resetForNetworkRecovery()`
+        // still runs when `pending` is non-empty so default relays also reconnect.
+        context.torForeground.value = true
+        context.manager.subscribe(filter: makeFilter(), id: "queued-fallback-sub", relayUrls: [queuedURL]) { _ in }
+        context.torWaiter.isReady = true
+        center.post(name: .TorDidBecomeReady, object: nil)
+
+        let recoveredAll = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.contains(where: { $0.url == queuedURL && $0.isConnected })
+        }
+        XCTAssertTrue(recoveredAll)
+    }
+
+    @MainActor
+    func test_torWillRestart_rearmsParkedEOSEFallbackAfterGenerationBump() async {
+        let center = NotificationCenter()
+        let relayURL = "wss://parked-eose-restart.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "parked-restart-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+
+        center.post(name: .TorWillRestart, object: nil)
+        let rearmed = await waitUntil {
+            context.scheduler.scheduled.count == 2
+        }
+        XCTAssertTrue(rearmed)
+
+        // Pre-restart fallback timer belongs to the invalidated connection generation.
+        context.scheduler.runNext()
+        await Task.yield()
+        await drainMainQueue()
+        XCTAssertEqual(eoseCount, 0)
+
+        // Re-armed fallback timer fires on the post-restart connection generation.
+        context.scheduler.runNext()
+        let fired = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(fired)
+        XCTAssertEqual(eoseCount, 1)
+    }
+
+    @MainActor
+    func test_torWillRestart_whenBackgrounded_disconnectsWithoutQueuingReconnect() async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let connected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(connected)
+        let initialConnections = context.sessionFactory.allConnections
+        let initialAwaitCount = context.torWaiter.awaitCallCount
+
+        context.torForeground.value = false
+        context.torWaiter.isReady = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let disconnected = await waitUntil {
+            !context.manager.isConnected &&
+            initialConnections.allSatisfy { $0.cancelCallCount >= 1 }
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertEqual(context.torWaiter.awaitCallCount, initialAwaitCount)
+    }
+
+    @MainActor
+    func test_torWillRestart_whileInactive_unblocksParkedEOSECallbacks() async {
+        let center = NotificationCenter()
+        let relayURL = "wss://parked-eose-inactive.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "parked-inactive-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(eoseCount, 0)
+
+        context.activationAllowed.value = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let unblocked = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(unblocked)
+    }
+
+    @MainActor
+    func test_torWillRestart_whileBackgrounded_rearmsParkedEOSEFallback() async {
+        let center = NotificationCenter()
+        let relayURL = "wss://parked-eose-bg.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "parked-bg-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+
+        context.torForeground.value = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        let rearmed = await waitUntil {
+            context.scheduler.scheduled.count == 2
+        }
+        XCTAssertTrue(rearmed)
+
+        // Pre-restart fallback timer is voided by disconnect()'s generation bump.
+        context.scheduler.runNext()
+        await Task.yield()
+        await drainMainQueue()
+        XCTAssertEqual(eoseCount, 0)
+
+        // Re-armed fallback timer fires cleanly even though reconnect was skipped in background.
+        context.scheduler.runNext()
+        let fired = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(fired)
+    }
+
+    @MainActor
+    func test_staleTorDidBecomeReady_whileTorNotReady_doesNotPrematurelyPromoteParkedEOSE() async {
+        let center = NotificationCenter()
+        let relayURL = "wss://stale-ready-eose.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "stale-ready-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+
+        // A stale `.TorDidBecomeReady` arrives while Tor is already back in not-ready state,
+        // followed by `.TorWillRestart`. Drain `DispatchQueue.main` so `.TorDidBecomeReady`'s
+        // `.receive(on: DispatchQueue.main)` sink executes before `.TorWillRestart`: the parked
+        // callback must stay parked without scheduling a promoted EOSE fallback timer, and
+        // `.TorWillRestart` must re-arm the fallback cleanly for the new connection generation.
+        center.post(name: .TorDidBecomeReady, object: nil)
+        await drainMainQueue()
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+        XCTAssertEqual(eoseCount, 0)
+
+        center.post(name: .TorWillRestart, object: nil)
+        await drainMainQueue()
+        XCTAssertEqual(context.scheduler.scheduled.count, 2)
+        XCTAssertEqual(eoseCount, 0)
+
+        // Pre-restart timer was invalidated by connectionGeneration bump; re-armed timer fires once.
+        context.scheduler.runNext()
+        await drainMainQueue()
+        XCTAssertEqual(eoseCount, 0)
+
+        context.scheduler.runNext()
+        let fired = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(fired)
+    }
+
+    @MainActor
+    func test_torWillRestart_whileTorStillReportsReady_defersReconnectUntilTorDidBecomeReady() async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let initialConnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.count == self.expectedDefaultRelayCount &&
+            context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(initialConnected)
+        let initialConnections = context.sessionFactory.allConnections
+        XCTAssertEqual(initialConnections.count, expectedDefaultRelayCount)
+
+        // Post `.TorWillRestart` while `torIsReady()` still returns true (the
+        // ordering when `.TorWillRestart` posts before `isReady` flips to false).
+        // Sockets must be torn down without immediately recreating connections
+        // against the dying Arti instance.
+        center.post(name: .TorWillRestart, object: nil)
+        await Task.yield()
+        await drainMainQueue()
+
+        XCTAssertFalse(context.manager.isConnected)
+        XCTAssertFalse(context.manager.isDMRelayConnected)
+        XCTAssertTrue(initialConnections.allSatisfy { $0.cancelCallCount >= 1 })
+        XCTAssertEqual(context.sessionFactory.allConnections.count, initialConnections.count)
+
+        // Reconnection proceeds only once `.TorDidBecomeReady` fires.
+        center.post(name: .TorDidBecomeReady, object: nil)
+        let reconnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(context.sessionFactory.allConnections.count, initialConnections.count * 2)
+    }
+
+    @MainActor
+    func test_torWillRestart_whenTorStillReportsReady_defersParkedEOSEUntilTorDidBecomeReady() async throws {
+        let center = NotificationCenter()
+        let relayURL = "wss://already-ready-restart.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "already-ready-restart-sub",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+
+        // Even if `torIsReady()` returns true when `.TorWillRestart` posts
+        // synchronously, `handleTorWillRestart()` must keep parked EOSE
+        // callbacks parked (with a re-armed fallback timer) and defer socket
+        // creation until `.TorDidBecomeReady`.
+        context.torWaiter.isReady = true
+        center.post(name: .TorWillRestart, object: nil)
+        await Task.yield()
+        await drainMainQueue()
+
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(context.scheduler.scheduled.count, 2)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertTrue(context.sessionFactory.allConnections.isEmpty)
+
+        center.post(name: .TorDidBecomeReady, object: nil)
+        let connected = await waitUntil {
+            context.manager.debugPendingEOSECallbackCount == 0 &&
+            context.manager.relays.contains(where: { $0.url == relayURL && $0.isConnected })
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        try connection.emitEOSE(subscriptionID: "already-ready-restart-sub")
+
+        let receivedEOSE = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(receivedEOSE)
+    }
+
+    @MainActor
+    func test_torWillRestart_handlesMainThreadSynchronouslyBeforeAsyncURLSessionCancelCallbacks() async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            notificationCenter: center
+        )
+        context.manager.connect()
+
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let connected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.first(where: { $0.url == defaultURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        var eoseCount = 0
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "cancel-race-sub",
+            relayUrls: [defaultURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: defaultURL))
+        let scheduledBeforeRestart = context.scheduler.scheduled.count
+
+        // Simulate URLSession.invalidateAndCancel() failing `receive` with URLError(.cancelled)
+        // on the same main-actor turn right before TorManager posts `.TorWillRestart`.
+        connection.fail(error: URLError(.cancelled))
+        context.torWaiter.isReady = false
+        center.post(name: .TorWillRestart, object: nil)
+
+        // Allow the queued async `handleDisconnection` Task to execute.
+        await Task.yield()
+        await drainMainQueue()
+
+        XCTAssertEqual(context.scheduler.scheduled.count, scheduledBeforeRestart)
+        XCTAssertEqual(eoseCount, 1)
+        XCTAssertTrue(context.manager.relays.allSatisfy {
+            !$0.isConnected && $0.reconnectAttempts == 0 && $0.lastError == nil && $0.nextReconnectTime == nil
+        })
+    }
+
     private func makeContext(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data> = [],
@@ -2819,6 +3478,7 @@ final class NostrRelayManagerTests: XCTestCase {
         torIsForeground: Bool = true,
         notificationCenter: NotificationCenter = NotificationCenter(),
         customRelays: MutableRelayList = MutableRelayList(urls: []),
+        hasFollowedAuthorsSubject: CurrentValueSubject<Bool, Never>? = nil,
         jitterUnit: @escaping () -> Double = { 0.5 } // 0.5 -> jitter factor 1.0 (no jitter)
     ) -> RelayManagerTestContext {
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
@@ -2848,7 +3508,9 @@ final class NostrRelayManagerTests: XCTestCase {
                 now: { clock.now },
                 jitterUnit: jitterUnit,
                 notificationCenter: notificationCenter,
-                customRelays: { customRelays.urls }
+                customRelays: { customRelays.urls },
+                hasFollowedAuthors: { hasFollowedAuthorsSubject?.value ?? false },
+                hasFollowedAuthorsPublisher: hasFollowedAuthorsSubject?.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
             )
         )
         return RelayManagerTestContext(
@@ -2886,6 +3548,14 @@ final class NostrRelayManagerTests: XCTestCase {
         var invalid = event
         invalid.sig = String(repeating: "0", count: 128)
         return invalid
+    }
+
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
     }
 
     private func waitUntil(
