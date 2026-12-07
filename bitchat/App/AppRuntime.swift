@@ -197,6 +197,7 @@ final class AppRuntime {
         sharedContentStore: SharedContentStore? = nil,
         dependencies: AppRuntimeDependencies? = nil,
         transport: Transport? = nil,
+        nostrTransport: NostrTransport? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         if !TestEnvironment.isRunningTests {
@@ -227,6 +228,8 @@ final class AppRuntime {
                 locationManager: locationManager,
                 userDefaults: userDefaults,
                 readReceiptsDefaults: userDefaults,
+                nostrTransport: nostrTransport,
+                nostrActivationAllowed: dependencies.activationAllowed,
                 panicRecoveryOperations: .ephemeral(),
                 panicNetworkLifecycle: .noop
             )
@@ -238,7 +241,9 @@ final class AppRuntime {
                 conversations: conversations,
                 peerIdentityStore: peerIdentityStore,
                 locationPresenceStore: locationPresenceStore,
-                locationManager: locationManager
+                locationManager: locationManager,
+                nostrTransport: nostrTransport,
+                nostrActivationAllowed: dependencies.activationAllowed
             )
         }
         if dependencies.isApplicationBackgrounded() {
@@ -408,7 +413,9 @@ final class AppRuntime {
             if Geohash.isValidGeohash(geohash) {
                 appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
+                appChromeModel.requestPlaceChatMode()
                 locationChannelsModel.teleport(to: geohash)
+                publicChatModel.requestLanding()
                 dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
             }
         }
@@ -435,7 +442,11 @@ final class AppRuntime {
     #if os(macOS)
     func handleMacDidBecomeActiveNotification() {
         chatViewModel.setAppActive(true)
+        if chatViewModel.networkActivationAllowed {
+            chatViewModel.pruneAllExpiredPrivateMessages()
+        }
         handleDidBecomeActiveNotification()
+        flushPendingNostrDeliveries()
     }
     #endif
 
@@ -702,9 +713,7 @@ final class AppRuntime {
         if includeActiveNotifications {
             chatViewModel.pruneAllExpiredPrivateMessages()
             chatViewModel.handleDidBecomeActive()
-            chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
-            chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
-            chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
+            flushPendingNostrDeliveries()
             checkForSharedContent()
         }
     }
@@ -745,8 +754,9 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed,
-              dependencies.activationAllowed() else { return }
+        guard chatViewModel.networkActivationAllowed else { return }
+        chatViewModel.pruneAllExpiredPrivateMessages()
+        guard dependencies.activationAllowed() else { return }
         cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()
         if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
@@ -802,6 +812,7 @@ final class AppRuntime {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
+            conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
             return
         }
@@ -830,9 +841,11 @@ final class AppRuntime {
                         content: content,
                         senderPubkeyHex: senderHex,
                         peerID: targetPeerID,
+                        recipientPubkeyHex: currentIdentity.publicKeyHex,
                         timestamp: createdAt
                     )
                 }
+                conversations.requestPrivateLanding()
                 clearDeliveredNotifications(forPrivatePeer: targetPeerID)
             }
             return
@@ -844,6 +857,7 @@ final class AppRuntime {
             chatViewModel.endPrivateChat()
             locationChannelsModel.select(.mesh)
             appChromeModel.requestRootTab(.nearby)
+            publicChatModel.requestLanding()
             dependencies.clearDeliveredNotifications([
                 NotificationService.nearbyThreadID,
                 NotificationService.meshMentionsThreadID
@@ -1165,6 +1179,16 @@ private extension AppRuntime {
         case .forwardToChat:
             chatViewModel.handleScreenshotCaptured()
         }
+    }
+
+    func flushPendingNostrDeliveries() {
+        // Group and GeoDM coordinators prune expired offline entries and retry
+        // mesh deliveries before checking `isNostrDMRelayConnected()`, while
+        // `retryUnconfirmedNostrMessages()` checks `isNostrDeliveryAllowed`.
+        guard chatViewModel.networkActivationAllowed else { return }
+        chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+        chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
+        chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
     }
 
     func openExternalURL(_ url: URL) {
